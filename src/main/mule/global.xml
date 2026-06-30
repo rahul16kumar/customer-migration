@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns:anypoint-mq="http://www.mulesoft.org/schema/mule/anypoint-mq"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core
+            http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http
+            http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/db
+            http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd
+        http://www.mulesoft.org/schema/mule/anypoint-mq
+            http://www.mulesoft.org/schema/mule/anypoint-mq/current/mule-anypoint-mq.xsd">
+
+    <!-- ============================================================
+         Configuration Properties
+         ============================================================ -->
+    <configuration-properties
+        file="config.properties"
+        doc:name="Configuration Properties"
+        doc:description="Loads all environment-specific property placeholders from config.properties"/>
+
+    <!-- ============================================================
+         HTTP Listener Config
+         Inbound trigger for the /migrate endpoint
+         ============================================================ -->
+    <http:listener-config
+        name="HTTP_Listener_config"
+        doc:name="HTTP Listener Config"
+        doc:description="HTTP listener that accepts inbound requests to trigger the customer migration batch job">
+        <http:listener-connection
+            host="${http.host}"
+            port="${http.port}"/>
+    </http:listener-config>
+
+    <!-- ============================================================
+         Database Config
+         Source: legacy_customers table (MySQL/JDBC)
+         ============================================================ -->
+    <db:config
+        name="Database_Config"
+        doc:name="Database Config"
+        doc:description="JDBC connection to the legacy database containing the customer records to be migrated">
+        <db:generic-connection
+            url="${db.url}"
+            user="${db.user}"
+            password="${db.password}"
+            driverClassName="${db.driver}"/>
+    </db:config>
+
+    <!-- ============================================================
+         HTTP Request Config — Bulk Upsert Target API
+         Used by Batch Step 2 to POST aggregated records in batches of 50
+         ============================================================ -->
+    <http:request-config
+        name="HTTP_Request_config_BulkUpsert"
+        doc:name="HTTP Request Config - Bulk Upsert"
+        doc:description="HTTP connection to the target system's bulk upsert API endpoint"
+        basePath="${bulk.upsert.basePath}">
+        <http:request-connection
+            protocol="HTTPS"
+            host="${bulk.upsert.host}"
+            port="${bulk.upsert.port}"/>
+    </http:request-config>
+
+    <!-- ============================================================
+         Anypoint MQ Config — Dead Letter Queue
+         Used by Batch Step 3 (dlq-routing-step) to publish failed records
+         ============================================================ -->
+    <anypoint-mq:config
+        name="Anypoint_MQ_Config"
+        doc:name="Anypoint MQ Config"
+        doc:description="Anypoint MQ connection used to publish failed batch records to the customer-migration-dlq Dead Letter Queue">
+        <anypoint-mq:connection
+            url="${amq.url}"
+            clientId="${amq.clientId}"
+            clientSecret="${amq.clientSecret}"/>
+    </anypoint-mq:config>
+
+</mule>

@@ -1,0 +1,221 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:batch="http://www.mulesoft.org/schema/mule/batch"
+      xmlns:anypoint-mq="http://www.mulesoft.org/schema/mule/anypoint-mq"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core
+            http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http
+            http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/db
+            http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd
+        http://www.mulesoft.org/schema/mule/ee/core
+            http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+        http://www.mulesoft.org/schema/mule/batch
+            http://www.mulesoft.org/schema/mule/batch/current/mule-batch.xsd
+        http://www.mulesoft.org/schema/mule/anypoint-mq
+            http://www.mulesoft.org/schema/mule/anypoint-mq/current/mule-anypoint-mq.xsd">
+
+    <!-- ================================================================
+         Flow: execute-customer-migration-flow
+         Description:
+           Resilient batch processing pipeline that migrates active customers
+           from a legacy database to a target system via bulk HTTP upsert,
+           with a Dead Letter Queue (DLQ) pattern for failed records.
+
+         Pipeline Overview:
+           1. HTTP Listener  : Triggered via POST /migrate
+           2. DB Select      : Streaming query of active legacy customers
+           3. Batch Job      : Processes records in parallel with 3 steps
+              - Step 1       : Transform each record (DataWeave mapping)
+              - Step 2       : Aggregate 50 records, POST to bulk-upsert API
+              - Step 3       : Catch all failures, publish to Anypoint MQ DLQ
+           4. On Complete    : Log migration summary statistics
+         ================================================================ -->
+    <flow name="execute-customer-migration-flow"
+          doc:name="Execute Customer Migration Flow"
+          doc:description="Orchestrates the full customer migration pipeline: reads active records from the legacy DB using streaming, processes them through a resilient batch job with transformation, bulk HTTP upsert, and DLQ routing for failures.">
+
+        <!-- ============================================================
+             STEP 1 — HTTP Listener
+             Accepts a POST or GET request to /migrate to trigger the job.
+             Returns immediately; batch processing runs asynchronously.
+             ============================================================ -->
+        <http:listener
+            config-ref="HTTP_Listener_config"
+            path="/migrate"
+            doc:name="POST /migrate"
+            doc:description="Inbound HTTP trigger on /migrate that initiates the customer migration batch job"/>
+
+        <!-- ============================================================
+             STEP 2 — Database Select (Streaming)
+             Queries all ACTIVE records from legacy_customers.
+             streaming=true ensures records are read row-by-row from the
+             JDBC ResultSet, preventing out-of-memory errors on large tables.
+             ============================================================ -->
+        <db:select
+            config-ref="Database_Config"
+            doc:name="Select Active Legacy Customers"
+            doc:description="Streaming SELECT of all ACTIVE records from legacy_customers. Streaming prevents loading the entire result set into memory.">
+            <db:sql><![CDATA[SELECT * FROM legacy_customers WHERE account_status = 'ACTIVE']]></db:sql>
+        </db:select>
+
+        <!-- ============================================================
+             STEP 3 — Batch Job
+             blockSize=200        : Each batch block contains 200 records
+             maxConcurrency=5     : Up to 5 blocks processed in parallel
+             maxFailedRecords=-1  : Never abort the job due to failures;
+                                    process ALL records regardless of errors
+             ============================================================ -->
+        <batch:job
+            jobName="customer-migration-batch-job"
+            blockSize="200"
+            maxConcurrency="5"
+            maxFailedRecords="-1"
+            doc:name="Customer Migration Batch Job"
+            doc:description="Core batch engine. Processes all active customer records with parallel concurrency. maxFailedRecords=-1 ensures the job runs to completion even if individual records fail.">
+
+            <batch:process-records>
+
+                <!-- ====================================================
+                     BATCH STEP 1 — transform-step
+                     acceptPolicy=NO_FAILURES: Only process records that
+                     have not failed in a previous step (clean records only).
+
+                     DataWeave mapping:
+                       - customerId    : direct mapping from payload.id
+                       - customerName  : uppercased payload.name
+                       - region        : payload.region with "UNKNOWN" default
+                     ==================================================== -->
+                <batch:step
+                    name="transform-step"
+                    acceptPolicy="NO_FAILURES"
+                    doc:name="Transform Step"
+                    doc:description="Maps legacy customer fields to the target schema. Accepts only records with no prior failures to ensure clean data reaches the bulk-upsert API.">
+
+                    <ee:transform
+                        doc:name="Map Legacy Customer to Target Schema"
+                        doc:description="DataWeave 2.0 transformation: maps id→customerId, uppercases name→customerName, defaults missing region to UNKNOWN">
+                        <ee:message>
+                            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    customerId   : payload.id,
+    customerName : upper(payload.name),
+    region       : payload.region default "UNKNOWN"
+}]]></ee:set-payload>
+                        </ee:message>
+                    </ee:transform>
+
+                </batch:step>
+
+                <!-- ====================================================
+                     BATCH STEP 2 — bulk-upload-step
+                     acceptPolicy=NO_FAILURES: Only successfully transformed
+                     records flow into this step.
+
+                     Batch Aggregator (size=50):
+                       Buffers 50 transformed records before executing the
+                       HTTP POST, significantly reducing the number of API
+                       calls vs. one-record-at-a-time upserts.
+                     ==================================================== -->
+                <batch:step
+                    name="bulk-upload-step"
+                    acceptPolicy="NO_FAILURES"
+                    doc:name="Bulk Upload Step"
+                    doc:description="Aggregates transformed records into groups of 50 and POSTs each group to the target system's bulk-upsert API endpoint.">
+
+                    <batch:aggregator
+                        size="50"
+                        doc:name="Aggregate 50 Records"
+                        doc:description="Collects 50 records per batch window before triggering the bulk HTTP POST, reducing API round-trips by a factor of 50.">
+
+                        <http:request
+                            config-ref="HTTP_Request_config_BulkUpsert"
+                            method="POST"
+                            path="/v1/bulk-upsert"
+                            doc:name="POST /v1/bulk-upsert"
+                            doc:description="Sends an aggregated batch of 50 transformed customer records to the target system's bulk upsert endpoint in a single HTTP POST request."/>
+
+                    </batch:aggregator>
+
+                </batch:step>
+
+                <!-- ====================================================
+                     BATCH STEP 3 — dlq-routing-step  (DLQ Catcher)
+                     acceptPolicy=ONLY_FAILURES: This step ONLY processes
+                     records that failed in Step 1 or Step 2. Healthy
+                     records bypass this step entirely.
+
+                     DLQ Envelope (DataWeave):
+                       - failedRecordId : the original record's id
+                       - errorType      : structured error type identifier
+                                          from Batch::getFirstError()
+                       - errorMessage   : human-readable error description
+
+                     Anypoint MQ Publish:
+                       Sends the DLQ envelope to "customer-migration-dlq"
+                       for downstream triage, alerting, or replay.
+                     ==================================================== -->
+                <batch:step
+                    name="dlq-routing-step"
+                    acceptPolicy="ONLY_FAILURES"
+                    doc:name="DLQ Routing Step"
+                    doc:description="Dead Letter Queue catcher. Routes ALL failed records (from any prior step) into the customer-migration-dlq Anypoint MQ queue for triage and potential replay.">
+
+                    <ee:transform
+                        doc:name="Build DLQ Failure Envelope"
+                        doc:description="Constructs a structured JSON DLQ message containing the failed record's ID, the error type identifier, and the detailed error description for downstream investigation.">
+                        <ee:message>
+                            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    failedRecordId : payload.id,
+    errorType      : Batch::getFirstError().errorType.identifier,
+    errorMessage   : Batch::getFirstError().detailedDescription
+}]]></ee:set-payload>
+                        </ee:message>
+                    </ee:transform>
+
+                    <anypoint-mq:publish
+                        config-ref="Anypoint_MQ_Config"
+                        destination="customer-migration-dlq"
+                        doc:name="Publish to customer-migration-dlq"
+                        doc:description="Sends the structured DLQ failure envelope to the customer-migration-dlq Anypoint MQ queue. Enables async triage, alerting, and record replay without blocking the main batch job."/>
+
+                </batch:step>
+
+            </batch:process-records>
+
+            <!-- ========================================================
+                 ON COMPLETE PHASE
+                 Executes once after ALL batch blocks have finished
+                 (both successful and failed).
+
+                 payload in this phase is the BatchJobResult object with:
+                   - payload.totalRecords      : total records processed
+                   - payload.successfulRecords : records that succeeded
+                   - payload.failedRecords     : records routed to DLQ
+                 ======================================================== -->
+            <batch:on-complete>
+
+                <logger
+                    level="INFO"
+                    message="#['Customer migration complete. | Total: ' ++ (payload.totalRecords as String) ++ ' | Successful: ' ++ (payload.successfulRecords as String) ++ ' | Failed: ' ++ (payload.failedRecords as String)]"
+                    doc:name="Log Migration Summary"
+                    doc:description="Logs the final batch job statistics: total records processed, successful upserts, and failed records sent to the DLQ."/>
+
+            </batch:on-complete>
+
+        </batch:job>
+
+    </flow>
+
+</mule>
